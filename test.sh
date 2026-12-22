@@ -148,6 +148,41 @@ EOF
 )
 check "macro shadowing" "$exp" "$out"
 
+# 8b. graph reduction: sharing, GC statistics, Church probe
+out=$("$BIN" -g -e '(\x y. y x) a b')
+exp=$(cat <<'EOF'
+=> b a
+  [7 graph steps, 35 nodes, 0 GCs]
+EOF
+)
+check "graph reduction" "$exp" "$out"
+
+rc=0
+out=$("$BIN" -g -n 3 -e '(\x y. y x) a b' 2>&1) || rc=$?
+case "$out" in
+    *"stopped after 3 graph steps"*)
+        printf 'ok   graph step limit\n'
+        pass=$((pass + 1))
+        ;;
+    *)
+        printf 'FAIL graph step limit\n%s\n' "$out"
+        fail=$((fail + 1))
+        ;;
+esac
+check_rc "graph limit exit status" 2 "$rc"
+
+out=$("$BIN" -d graph)
+case "$out" in
+    *"Church 6, 8756 graph steps"*"7 GCs"*)
+        printf 'ok   graph demo computes factorial with GC\n'
+        pass=$((pass + 1))
+        ;;
+    *)
+        printf 'FAIL graph demo computes factorial with GC\n%s\n' "$out"
+        fail=$((fail + 1))
+        ;;
+esac
+
 # 9. recursion in a macro definition is reported, not looped forever
 out=$(printf ':def loop = loop\nloop\n' | "$BIN" 2>&1)
 case "$out" in

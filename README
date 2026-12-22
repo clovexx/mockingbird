@@ -1,0 +1,266 @@
+Mockingbird
+===========
+
+A tiny untyped lambda calculus and SKI combinator machine in one C file,
+with no dependencies beyond libc. It includes both a direct beta reducer
+and a shared graph reducer with mark-sweep GC.
+
+The mockingbird is the bird that calls itself: M = \x. x x. Feed it to
+itself and you get M M, the smallest term that never stops. That is the
+whole spirit of this thing: a few rules, no types, no hurry.
+
+
+BUILD
+-----
+
+    make
+
+That produces a single binary, mockingbird. There is nothing else to
+install. For a quick check:
+
+    make test
+
+
+TRY IT
+------
+
+    ./mockingbird
+
+    Mockingbird 1.0.0: untyped lambda calculus & SKI combinators
+    :help for commands, :demo for demos
+
+    λ> :def two = \f x. f (f x)
+    two = λf. λx. f (f x)
+    λ> :def three = \f x. f (f (f x))
+    three = λf. λx. f (f (f x))
+    λ> :def add = \m n f x. m f (n f x)
+    add = λm. λn. λf. λx. m f (n f x)
+    λ> add two three
+    => λf. λx. f (f (f (f (f x))))
+      [Church 5, 6 steps]
+
+Church numerals are recognized on the way out, so the result is annotated
+with its value. false and Church 0 are the same term (λx. λy. y), and the
+tool will tell you so.
+
+One-shot evaluation works too:
+
+    ./mockingbird -e '(\x. \y. x) y'
+    => λy1. y
+      [1 step]
+
+The fresh name y1 is not a quirk: the argument y must not be captured by
+the inner binder λy, so that binder is renamed.
+
+
+REDUCTION ORDER
+---------------
+
+Normal order (the default) only substitutes into a function body, so an
+unused divergent argument is never evaluated:
+
+    ./mockingbird -e '(\x. \y. y) ((\x. x x) (\x. x x))'
+    => λy. y
+      [1 step]
+
+Applicative order evaluates arguments first, and the same term never
+reaches a normal form:
+
+    ./mockingbird -a -n 1000 -e '(\x. \y. y) ((\x. x x) (\x. x x))'
+    => (λx. λy. y) ((λx. x x) (λx. x x))
+      [stopped after 1000 steps]
+
+
+FROM LAMBDAS TO BIRDS
+---------------------
+
+-k compiles a lambda term to the SKI combinatory basis and reduces it
+with S x y z -> x z (y z), K x y -> x, I x -> x:
+
+    ./mockingbird -k -e '\x y. y x'
+    SKI: S (S (K S) (K I)) K
+    => S (S (K S) (K I)) K
+      [normal form]
+
+    ./mockingbird -k -e '(\x y. y x) a b'
+    SKI: S (S (K S) (K I)) K a b
+    => b a
+      [7 steps]
+
+The translation is bracket abstraction with an eta rule:
+
+    [x] x     = I
+    [x] M     = K M           (x not free in M)
+    [x] (M N) = S [x]M [x]N
+    [x] (M x) = M             (x not free in M)
+
+Because abstraction only ever sees a combinator term, variables really
+do disappear. Free variables are kept as atoms, so you can apply a
+compiled bird to constants like a and b.
+
+
+SHARED GRAPHS, INDIRECTIONS, AND GC
+-----------------------------------
+
+-g runs the compiled SKI term on a mutable graph instead of a tree.
+Redexes are rewritten in place as indirections, so when
+S x y z -> x z (y z) duplicates z, both copies keep pointing at the same
+node. Reducing one occurrence updates the node for every other reference
+too.
+
+    ./mockingbird -g -e '(\x y. y x) a b'
+    => b a
+      [7 graph steps, 35 nodes, 0 GCs]
+
+The heap is a slab allocator with a mark-sweep collector. Collection runs
+at safe points between graph steps; indirection chains are path-compressed
+and unreachable nodes go onto the free list. The graph demo's factorial
+allocates 73,735 nodes and triggers 7 collections:
+
+    ./mockingbird -d graph
+    ...
+    λ> :graph pred four
+    => λf. λx. f (f (f x))
+      [Church 3, 316 graph steps, 1666 nodes, 0 GCs]
+    λ> :graph fact three
+    => λf. λx. f (f (f (f (f (f x)))))
+      [Church 6, 8756 graph steps, 73735 nodes, 7 GCs]
+
+SKI normal forms of Church numerals are large and unreadable, so after
+normalizing a graph the tool probes the result on two fresh atoms $f and
+$x in a separate graph. If it reads back as $f (... ($f $x)), the result
+is shown as a Church numeral and annotated with its value. Non-numeral
+results are printed as SKI normal forms, e.g. K or f a.
+
+-g -t shows each graph rewrite step; intermediate terms are printed after
+in-place indirections are resolved.
+
+
+COMMANDS
+--------
+
+    TERM
+        Normalize a lambda term using normal order.
+
+    :app TERM
+        Normalize using applicative order.
+
+    :ski TERM
+        Compile to SKI combinators and normalize.
+
+    :graph TERM
+        Compile to SKI and reduce a shared graph with GC.
+
+    :trace TERM
+        Print every beta-reduction step.
+
+    :def NAME = TERM
+        Define a macro, expanded wherever NAME appears free.
+
+    :defs
+        List defined macros.
+
+    :limit N
+        Set the step limit (default 100000).
+
+    :demo [NAME]
+        List demos, or run one.
+
+    :help, :quit
+        Help, exit.
+
+Input accepts both ASCII \x. ... and Unicode λx. .... Multi-binder
+sugar is supported: \f x. f x means λf. λx. f x. A lambda used as an
+argument needs parentheses, as in f (\x. x).
+
+
+DEMOS
+-----
+
+    ./mockingbird -d
+
+    available demos:
+      church       Church numerals and arithmetic
+      logic        booleans and pairs
+      divergence   normal order vs applicative order
+      ski          bracket abstraction to S, K, I
+      graph        shared SKI graph reduction with GC
+
+church builds successor, addition, multiplication, exponentiation,
+predecessor, iszero, and factorial via the Y combinator. fact three
+reduces to Church 6 in 646 beta steps. graph runs the same kind of
+arithmetic through bracket abstraction and the shared graph reducer,
+where the same fact three takes 8,756 graph steps, 73,735 nodes, and 7
+garbage collections.
+
+Run one with ./mockingbird -d church, or from the REPL with
+:demo church. Demo definitions stay in the environment afterwards, so
+you can keep playing with them.
+
+
+OPTIONS
+-------
+
+    -e, --eval TERM
+        Evaluate TERM and exit.
+
+    -a, --applicative
+        Use applicative order (default: normal).
+
+    -k, --ski
+        Compile to S, K, I combinators and normalize.
+
+    -g, --graph
+        Compile to SKI and reduce a shared graph with GC.
+
+    -t, --trace
+        Print every reduction step.
+
+    -n, --limit N
+        Step limit (default: 100000).
+
+    -d, --demo [NAME]
+        List demos, or run one.
+
+    -h, --help
+        Show help.
+
+    -v, --version
+        Show version.
+
+Without -e or -d the REPL starts. Piped input works without prompts,
+which is what the test suite uses.
+
+
+IMPLEMENTATION NOTES
+--------------------
+
+- Terms are immutable trees allocated in an arena; one arena is thrown
+  away after each expression.
+- Substitution is capture-avoiding: a binder is alpha-renamed when it
+  would capture a variable from the replacement.
+- Normal order is leftmost-outermost, including under binders.
+  Applicative order is leftmost-innermost.
+- SKI reduction flattens the application spine and rewrites the leftmost
+  redex; this tree mode (-k) is independent from the graph reducer.
+- Graph reduction (-g) keeps shared subgraphs by rewriting redex nodes
+  into indirections, allocates from 4096-node slabs, and collects with
+  an iterative mark-sweep GC. Leftmost-outermost rewriting is preserved;
+  the step limit is checked before each rewrite, with a separate
+  non-mutating redex scan to distinguish an exact normal form from a
+  timeout.
+- Church probe applies a normalized SKI graph to fresh atoms $f and $x in
+  a separate small graph. Only a clean $f (... ($f $x)) readback is
+  reported as a Church numeral; the main graph statistics stay those of
+  the original reduction.
+- Macros (:def) are expanded at parse time, respecting shadowing by
+  lambda binders. A self-referential macro is rejected via a depth limit.
+- The step limit stops runaway terms and returns exit status 2; a term
+  that reaches normal form on the exact last allowed step still counts as
+  success.
+
+
+LICENSE
+-------
+
+MIT. See LICENSE.

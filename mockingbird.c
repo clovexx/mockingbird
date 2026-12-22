@@ -25,6 +25,7 @@
 typedef struct {
     int applicative;
     int ski;
+    int graph;
     int trace;
     long limit;
     int color;
@@ -597,6 +598,407 @@ static int step_ski(Arena *a, const Term **tp) {
 }
 
 /* ------------------------------------------------------------------ */
+/* graph reducer: shared SKI graphs with mark-sweep GC                 */
+/* ------------------------------------------------------------------ */
+
+#define G_SLAB_SIZE 4096
+#define GRAPH_LOCAL_ARGS 32
+
+typedef enum { G_APP, G_ATOM, G_IND } GKind;
+
+typedef struct GNode GNode;
+struct GNode {
+    GKind kind;
+    const char *atom;
+    GNode *left, *right;
+    GNode *next;
+    unsigned char mark;
+};
+
+typedef struct GSlab {
+    struct GSlab *next;
+    GNode nodes[G_SLAB_SIZE];
+} GSlab;
+
+typedef struct {
+    GSlab *slabs;
+    GNode *free_list;
+    size_t total_nodes;
+    size_t since_gc;
+    size_t gc_threshold;
+    size_t collections;
+    size_t allocations;
+} Graph;
+
+static void graph_init(Graph *g) {
+    memset(g, 0, sizeof *g);
+    g->gc_threshold = 4096;
+}
+
+static void graph_add_slab(Graph *g) {
+    GSlab *s = malloc(sizeof *s);
+    if (!s) die("out of memory");
+    s->next = g->slabs;
+    g->slabs = s;
+    for (size_t i = 0; i < G_SLAB_SIZE; i++) {
+        s->nodes[i].kind = G_ATOM;
+        s->nodes[i].atom = NULL;
+        s->nodes[i].left = NULL;
+        s->nodes[i].right = NULL;
+        s->nodes[i].mark = 0;
+        s->nodes[i].next = g->free_list;
+        g->free_list = &s->nodes[i];
+    }
+    g->total_nodes += G_SLAB_SIZE;
+}
+
+static GNode *g_alloc(Graph *g) {
+    if (!g->free_list) graph_add_slab(g);
+    GNode *n = g->free_list;
+    g->free_list = n->next;
+    n->kind = G_ATOM;
+    n->atom = NULL;
+    n->left = NULL;
+    n->right = NULL;
+    n->next = NULL;
+    n->mark = 0;
+    g->since_gc++;
+    g->allocations++;
+    return n;
+}
+
+static GNode *g_atom(Graph *g, const char *name) {
+    GNode *n = g_alloc(g);
+    n->kind = G_ATOM;
+    n->atom = name;
+    return n;
+}
+
+static GNode *g_app(Graph *g, GNode *left, GNode *right) {
+    GNode *n = g_alloc(g);
+    n->kind = G_APP;
+    n->left = left;
+    n->right = right;
+    return n;
+}
+
+static GNode *g_deref(GNode *n) {
+    if (n->kind != G_IND) return n;
+    GNode *target = n;
+    while (target->kind == G_IND) target = target->left;
+    while (n->kind == G_IND) {
+        GNode *next = n->left;
+        n->left = target;
+        n = next;
+    }
+    return target;
+}
+
+static void graph_indirect(GNode *n, GNode *target) {
+    if (n == target) return;
+    n->kind = G_IND;
+    n->atom = NULL;
+    n->left = target;
+    n->right = NULL;
+}
+
+static void mark_push(GNode ***stack, size_t *len, size_t *cap, GNode *n) {
+    if (!n) return;
+    if (*len == *cap) {
+        size_t ncap = *cap ? *cap * 2 : 256;
+        GNode **ns = realloc(*stack, ncap * sizeof *ns);
+        if (!ns) die("out of memory");
+        *stack = ns;
+        *cap = ncap;
+    }
+    (*stack)[(*len)++] = n;
+}
+
+static void graph_collect(Graph *g, GNode *root) {
+    GNode **stack = NULL;
+    size_t len = 0, cap = 0;
+    mark_push(&stack, &len, &cap, root);
+    while (len > 0) {
+        GNode *n = stack[--len];
+        if (n->mark) continue;
+        n->mark = 1;
+        if (n->kind == G_APP) {
+            mark_push(&stack, &len, &cap, n->left);
+            mark_push(&stack, &len, &cap, n->right);
+        } else if (n->kind == G_IND) {
+            mark_push(&stack, &len, &cap, n->left);
+        }
+    }
+    free(stack);
+
+    g->free_list = NULL;
+    size_t live = 0;
+    for (GSlab *s = g->slabs; s; s = s->next) {
+        for (size_t i = 0; i < G_SLAB_SIZE; i++) {
+            GNode *n = &s->nodes[i];
+            if (n->mark) {
+                n->mark = 0;
+                live++;
+            } else {
+                n->next = g->free_list;
+                g->free_list = n;
+            }
+        }
+    }
+    g->since_gc = 0;
+    g->gc_threshold = live * 2 + 4096;
+    g->collections++;
+}
+
+static void graph_free(Graph *g) {
+    GSlab *s = g->slabs;
+    while (s) {
+        GSlab *next = s->next;
+        free(s);
+        s = next;
+    }
+    g->slabs = NULL;
+    g->free_list = NULL;
+}
+
+static GNode *graph_from_term(Graph *g, const Term *t) {
+    if (t->kind == T_APP) {
+        GNode *l = graph_from_term(g, t->left);
+        GNode *r = graph_from_term(g, t->right);
+        return g_app(g, l, r);
+    }
+    return g_atom(g, t->name);
+}
+
+static void graph_print_rec(FILE *out, GNode *n, int context) {
+    n = g_deref(n);
+    int parens = n->kind == G_APP && context > 2;
+    if (parens) fputc('(', out);
+    if (n->kind == G_ATOM) {
+        fputs(n->atom ? n->atom : "?", out);
+    } else {
+        graph_print_rec(out, n->left, 2);
+        fputc(' ', out);
+        graph_print_rec(out, n->right, 3);
+    }
+    if (parens) fputc(')', out);
+}
+
+static void graph_print(FILE *out, GNode *root) {
+    graph_print_rec(out, root, 1);
+}
+
+typedef struct {
+    GNode *local[GRAPH_LOCAL_ARGS];
+    GNode **items;
+    size_t len, cap;
+    int heap;
+} ArgBuf;
+
+static void argbuf_init(ArgBuf *b) {
+    b->items = b->local;
+    b->len = 0;
+    b->cap = GRAPH_LOCAL_ARGS;
+    b->heap = 0;
+}
+
+static void argbuf_push(ArgBuf *b, GNode *n) {
+    if (b->len == b->cap) {
+        size_t ncap = b->cap * 2;
+        if (!b->heap) {
+            GNode **p = malloc(ncap * sizeof *p);
+            if (!p) die("out of memory");
+            memcpy(p, b->local, b->len * sizeof *p);
+            b->items = p;
+            b->heap = 1;
+        } else {
+            GNode **p = realloc(b->items, ncap * sizeof *p);
+            if (!p) die("out of memory");
+            b->items = p;
+        }
+        b->cap = ncap;
+    }
+    b->items[b->len++] = n;
+}
+
+static void argbuf_free(ArgBuf *b) {
+    if (b->heap) free(b->items);
+}
+
+static void graph_flatten(GNode *n, ArgBuf *b, GNode **head_out) {
+    GNode *h = n;
+    for (;;) {
+        h = g_deref(h);
+        if (h->kind != G_APP) break;
+        argbuf_push(b, h->right);
+        h = h->left;
+    }
+    *head_out = h;
+    for (size_t i = 0; i < b->len / 2; i++) {
+        GNode *tmp = b->items[i];
+        b->items[i] = b->items[b->len - 1 - i];
+        b->items[b->len - 1 - i] = tmp;
+    }
+}
+
+/*
+ * Reduce one leftmost-outermost redex somewhere below n, rewriting the
+ * redex node itself in place as an indirection so that every other
+ * reference to a shared subgraph sees the result.
+ */
+static int graph_reduce_step(Graph *g, GNode *n) {
+    n = g_deref(n);
+    if (n->kind != G_APP) return 0;
+
+    ArgBuf buf;
+    argbuf_init(&buf);
+    GNode *h = NULL;
+    graph_flatten(n, &buf, &h);
+    size_t argc = buf.len;
+    GNode **args = buf.items;
+
+    int changed = 0;
+    if (h->kind == G_ATOM && h->atom) {
+        const char *name = h->atom;
+        if (strcmp(name, "I") == 0 && argc >= 1) {
+            GNode *res = args[0];
+            for (size_t i = 1; i < argc; i++) res = g_app(g, res, args[i]);
+            graph_indirect(n, res);
+            changed = 1;
+        } else if (strcmp(name, "K") == 0 && argc >= 2) {
+            GNode *res = args[0];
+            for (size_t i = 2; i < argc; i++) res = g_app(g, res, args[i]);
+            graph_indirect(n, res);
+            changed = 1;
+        } else if (strcmp(name, "S") == 0 && argc >= 3) {
+            GNode *x = args[0];
+            GNode *y = args[1];
+            GNode *z = args[2];
+            GNode *res = g_app(g, g_app(g, x, z), g_app(g, y, z));
+            for (size_t i = 3; i < argc; i++) res = g_app(g, res, args[i]);
+            graph_indirect(n, res);
+            changed = 1;
+        }
+    }
+    if (!changed) {
+        for (size_t i = 0; i < argc; i++) {
+            if (graph_reduce_step(g, args[i])) {
+                changed = 1;
+                break;
+            }
+        }
+    }
+    argbuf_free(&buf);
+    return changed;
+}
+
+static int graph_has_redex(GNode *n) {
+    n = g_deref(n);
+    if (n->kind != G_APP) return 0;
+
+    ArgBuf buf;
+    argbuf_init(&buf);
+    GNode *h = NULL;
+    graph_flatten(n, &buf, &h);
+    size_t argc = buf.len;
+
+    int found = 0;
+    if (h->kind == G_ATOM && h->atom) {
+        const char *name = h->atom;
+        if ((strcmp(name, "I") == 0 && argc >= 1) ||
+            (strcmp(name, "K") == 0 && argc >= 2) ||
+            (strcmp(name, "S") == 0 && argc >= 3)) {
+            found = 1;
+        }
+    }
+    if (!found) {
+        for (size_t i = 0; i < argc; i++) {
+            if (graph_has_redex(buf.items[i])) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    argbuf_free(&buf);
+    return found;
+}
+
+static void graph_normalize(Graph *g, GNode *root, long limit, int trace,
+                            long *steps_out, int *limit_hit);
+
+/*
+ * Probe whether a normal SKI graph behaves like Church numeral n by
+ * applying it to two fresh atoms and reading back the resulting chain
+ * $f ($f (... $x)). Returns n, or -1 if it is not a Church numeral.
+ */
+static int graph_probe_church(Arena *a, const Term *compiled) {
+    Graph pg;
+    graph_init(&pg);
+    const Term *wrapper = mk_app(a,
+                          mk_app(a, compiled, mk_var(a, "$f")),
+                          mk_var(a, "$x"));
+    GNode *r = graph_from_term(&pg, wrapper);
+    long steps = 0;
+    int hit = 0;
+    graph_normalize(&pg, r, 1000000, 0, &steps, &hit);
+    int result = -1;
+    if (!hit) {
+        GNode *cur = g_deref(r);
+        int count = 0;
+        for (;;) {
+            cur = g_deref(cur);
+            if (cur->kind == G_ATOM) {
+                if (cur->atom && strcmp(cur->atom, "$x") == 0) result = count;
+                break;
+            }
+            GNode *fn = g_deref(cur->left);
+            if (fn->kind == G_ATOM && fn->atom &&
+                strcmp(fn->atom, "$f") == 0) {
+                count++;
+                cur = cur->right;
+            } else {
+                break;
+            }
+        }
+    }
+    graph_free(&pg);
+    return result;
+}
+
+static const Term *make_church_term(Arena *a, int n) {
+    const Term *body = mk_var(a, "x");
+    for (int i = 0; i < n; i++) body = mk_app(a, mk_var(a, "f"), body);
+    return mk_lam(a, "f", mk_lam(a, "x", body));
+}
+
+static void graph_normalize(Graph *g, GNode *root, long limit, int trace,
+                            long *steps_out, int *limit_hit) {
+    long steps = 0;
+    int hit = 0;
+    if (trace) {
+        fputs("  0: ", stdout);
+        graph_print(stdout, root);
+        putchar('\n');
+    }
+    for (;;) {
+        if (g->since_gc >= g->gc_threshold) graph_collect(g, root);
+        if (steps >= limit) {
+            if (graph_has_redex(root)) hit = 1;
+            break;
+        }
+        if (!graph_reduce_step(g, root)) break;
+        steps++;
+        if (trace) {
+            printf("  %ld: ", steps);
+            graph_print(stdout, root);
+            putchar('\n');
+        }
+    }
+    *steps_out = steps;
+    *limit_hit = hit;
+}
+
+/* ------------------------------------------------------------------ */
 /* normalization driver                                                */
 /* ------------------------------------------------------------------ */
 
@@ -783,6 +1185,55 @@ static int evaluate_text(Arena *a, const Env *env, const char *text, const Optio
         return 1;
     }
 
+    if (opt->graph) {
+        const Term *compiled = compile_ski(a, expanded);
+        if (opt->trace) {
+            printf("%sSKI:%s ", col(opt, C_BLUE), col(opt, C_RESET));
+            print_term(stdout, compiled);
+            putchar('\n');
+        }
+        Graph g;
+        graph_init(&g);
+        GNode *root = graph_from_term(&g, compiled);
+        long gsteps = 0;
+        int glimit = 0;
+        graph_normalize(&g, root, opt->limit, opt->trace, &gsteps, &glimit);
+        int church = -1;
+        if (!glimit) church = graph_probe_church(a, compiled);
+        printf("%s=>%s ", col(opt, C_GREEN), col(opt, C_RESET));
+        if (church >= 0) {
+            print_term(stdout, make_church_term(a, church));
+        } else {
+            graph_print(stdout, root);
+        }
+        putchar('\n');
+        if (glimit) {
+            print_annotation(opt, "stopped after %ld graph step%s, %zu nodes, %zu GC%s",
+                             gsteps, gsteps == 1 ? "" : "s",
+                             g.allocations, g.collections,
+                             g.collections == 1 ? "" : "s");
+            graph_free(&g);
+            return 2;
+        }
+        if (church >= 0) {
+            print_annotation(opt, "Church %d, %ld graph step%s, %zu nodes, %zu GC%s",
+                             church, gsteps, gsteps == 1 ? "" : "s",
+                             g.allocations, g.collections,
+                             g.collections == 1 ? "" : "s");
+        } else if (gsteps == 0) {
+            print_annotation(opt, "normal form, %zu nodes, %zu GC%s",
+                             g.allocations, g.collections,
+                             g.collections == 1 ? "" : "s");
+        } else {
+            print_annotation(opt, "%ld graph step%s, %zu nodes, %zu GC%s",
+                             gsteps, gsteps == 1 ? "" : "s",
+                             g.allocations, g.collections,
+                             g.collections == 1 ? "" : "s");
+        }
+        graph_free(&g);
+        return 0;
+    }
+
     const Term *work = expanded;
     if (opt->ski) {
         work = compile_ski(a, expanded);
@@ -892,6 +1343,26 @@ static const char *const demo_ski[] = {
     NULL
 };
 
+static const char *const demo_graph[] = {
+    ":def one = \\f x. f x",
+    ":def two = \\f x. f (f x)",
+    ":def three = \\f x. f (f (f x))",
+    ":def four = \\f x. f (f (f (f x)))",
+    ":def true = \\x y. x",
+    ":def false = \\x y. y",
+    ":def iszero = \\n. n (\\x. false) true",
+    ":def mul = \\m n f. m (n f)",
+    ":def pow = \\b e. e b",
+    ":def pred = \\n f x. n (\\g h. h (g f)) (\\u. x) (\\u. u)",
+    ":def Y = \\f. (\\x. f (x x)) (\\x. f (x x))",
+    ":def fact = Y (\\f n. iszero n one (mul n (f (pred n))))",
+    ":graph mul two three",
+    ":graph pow two three",
+    ":graph pred four",
+    ":graph fact three",
+    NULL
+};
+
 typedef struct {
     const char *name;
     const char *about;
@@ -903,6 +1374,7 @@ static const Demo demos[] = {
     { "logic",      "booleans and pairs",                demo_logic },
     { "divergence", "normal order vs applicative order", demo_divergence },
     { "ski",        "bracket abstraction to S, K, I",    demo_ski },
+    { "graph",      "shared SKI graph reduction with GC", demo_graph },
 };
 
 #define NDEMOS (sizeof demos / sizeof demos[0])
@@ -948,6 +1420,7 @@ static int process_line(char *line, Env *env, Options *opts) {
         puts("  TERM                 normalize a lambda term (normal order)");
         puts("  :app TERM            normalize using applicative order");
         puts("  :ski TERM            compile to S, K, I combinators and normalize");
+        puts("  :graph TERM          compile to SKI and reduce a shared graph with GC");
         puts("  :trace TERM          print every reduction step");
         puts("  :def NAME = TERM     define a macro");
         puts("  :defs                list defined macros");
@@ -1033,7 +1506,8 @@ static int process_line(char *line, Env *env, Options *opts) {
         return 0;
     }
 
-    if (strcmp(cmd, "app") == 0 || strcmp(cmd, "ski") == 0 || strcmp(cmd, "trace") == 0) {
+    if (strcmp(cmd, "app") == 0 || strcmp(cmd, "ski") == 0 ||
+        strcmp(cmd, "graph") == 0 || strcmp(cmd, "trace") == 0) {
         if (!*rest) {
             fprintf(stderr, "error: :%s needs a term\n", cmd);
             return 0;
@@ -1042,13 +1516,20 @@ static int process_line(char *line, Env *env, Options *opts) {
         if (strcmp(cmd, "app") == 0) {
             o.applicative = 1;
             o.ski = 0;
+            o.graph = 0;
             o.trace = 0;
         } else if (strcmp(cmd, "ski") == 0) {
             o.ski = 1;
+            o.graph = 0;
+            o.trace = 0;
+        } else if (strcmp(cmd, "graph") == 0) {
+            o.graph = 1;
+            o.ski = 0;
             o.trace = 0;
         } else {
             o.trace = 1;
             o.ski = 0;
+            o.graph = 0;
         }
         Arena a = {0};
         evaluate_text(&a, env, rest, &o);
@@ -1094,6 +1575,7 @@ static void print_usage(FILE *out) {
           "  -e, --eval TERM      evaluate TERM and exit\n"
           "  -a, --applicative    use applicative order (default: normal)\n"
           "  -k, --ski            compile to S, K, I combinators and normalize\n"
+          "  -g, --graph          compile to SKI and reduce a shared graph with GC\n"
           "  -t, --trace          print every reduction step\n"
           "  -n, --limit N        step limit (default: 100000)\n"
           "  -d, --demo [NAME]    list demos, or run one\n"
@@ -1163,6 +1645,8 @@ int main(int argc, char **argv) {
             opts.applicative = 1;
         } else if (strcmp(arg, "-k") == 0 || strcmp(arg, "--ski") == 0) {
             opts.ski = 1;
+        } else if (strcmp(arg, "-g") == 0 || strcmp(arg, "--graph") == 0) {
+            opts.graph = 1;
         } else if (strcmp(arg, "-t") == 0 || strcmp(arg, "--trace") == 0) {
             opts.trace = 1;
         } else if (strcmp(arg, "-e") == 0 || strcmp(arg, "--eval") == 0) {
